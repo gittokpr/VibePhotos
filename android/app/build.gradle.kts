@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.antigravity.photos"
-    compileSdk = 34
+    compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

@@ -1,10 +1,8 @@
-import 'dart:convert';
-import 'dart:io';
-
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:googleapis_auth/auth_io.dart';
 
 import '../models/gcp_config.dart';
+import '../services/gcp_storage_service.dart';
 
 class ConnectionForm extends StatefulWidget {
   final GcpConfig? initialConfig;
@@ -26,11 +24,13 @@ class _ConnectionFormState extends State<ConnectionForm> {
   final _formKey = GlobalKey<FormState>();
   late final TextEditingController _projectIdController;
   late final TextEditingController _bucketNameController;
-  String _serviceAccountJson = '';
-  String _importedFileName = '';
+  late final TextEditingController _clientIdController;
+  bool _isAuthenticating = false;
   bool _isTesting = false;
   bool _isSaving = false;
-  String? _testResult; // null = not tested, 'success', or error message
+  String? _testResult;
+  bool _isAuthenticated = false;
+  AccessCredentials? _oauthCredentials;
 
   @override
   void initState() {
@@ -41,70 +41,72 @@ class _ConnectionFormState extends State<ConnectionForm> {
     _bucketNameController = TextEditingController(
       text: widget.initialConfig?.bucketName ?? '',
     );
-    _serviceAccountJson = widget.initialConfig?.serviceAccountJson ?? '';
-    if (_serviceAccountJson.isNotEmpty) {
-      _importedFileName = 'Previously imported key';
-    }
+    _clientIdController = TextEditingController(
+      text: widget.initialConfig?.clientId ?? '',
+    );
+    _isAuthenticated = widget.initialConfig?.refreshToken != null &&
+        widget.initialConfig!.refreshToken!.isNotEmpty;
   }
 
   @override
   void dispose() {
     _projectIdController.dispose();
     _bucketNameController.dispose();
+    _clientIdController.dispose();
     super.dispose();
   }
 
   GcpConfig _buildConfig() => GcpConfig(
         projectId: _projectIdController.text.trim(),
         bucketName: _bucketNameController.text.trim(),
-        serviceAccountJson: _serviceAccountJson,
+        clientId: _clientIdController.text.trim(),
+        refreshToken: _oauthCredentials?.refreshToken,
+        accessToken: _oauthCredentials?.accessToken.data,
+        accessTokenExpiry: _oauthCredentials?.accessToken.expiry,
       );
 
   bool get _isFormValid =>
       _projectIdController.text.trim().isNotEmpty &&
       _bucketNameController.text.trim().isNotEmpty &&
-      _serviceAccountJson.isNotEmpty;
+      _clientIdController.text.trim().isNotEmpty &&
+      _isAuthenticated;
 
-  Future<void> _importJsonKey() async {
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['json'],
-    );
-
-    if (result != null && result.files.single.path != null) {
-      try {
-        final file = File(result.files.single.path!);
-        final contents = await file.readAsString();
-
-        // Validate it's a service account JSON
-        final parsed = jsonDecode(contents) as Map<String, dynamic>;
-        if (parsed['type'] != 'service_account') {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Invalid file — must be a JSON service account key',
-                ),
-              ),
-            );
-          }
-          return;
-        }
-
-        setState(() {
-          _serviceAccountJson = contents;
-          _importedFileName = result.files.single.name;
-          _testResult = null;
-        });
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Invalid file — must be a JSON service account key'),
-            ),
-          );
-        }
+  Future<void> _signInWithGoogle() async {
+    final clientId = _clientIdController.text.trim();
+    if (clientId.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Please enter your OAuth Client ID first'),
+          ),
+        );
       }
+      return;
+    }
+
+    setState(() {
+      _isAuthenticating = true;
+      _testResult = null;
+    });
+
+    try {
+      _oauthCredentials = await GcpStorageService.performOAuthFlow(clientId);
+      setState(() {
+        _isAuthenticated = true;
+        _testResult = null;
+      });
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Google authentication successful')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _testResult = e.toString());
+      }
+    } finally {
+      if (mounted) setState(() => _isAuthenticating = false);
     }
   }
 
@@ -146,7 +148,6 @@ class _ConnectionFormState extends State<ConnectionForm> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Section header
           Row(
             children: [
               Icon(Icons.build_outlined, color: theme.colorScheme.secondary),
@@ -207,28 +208,55 @@ class _ConnectionFormState extends State<ConnectionForm> {
           ),
           const SizedBox(height: 16),
 
-          // Import JSON Key
-          OutlinedButton.icon(
-            onPressed: _importJsonKey,
-            icon: const Icon(Icons.attach_file),
-            label: Text(
-              _importedFileName.isEmpty
-                  ? 'Import JSON Key'
-                  : _importedFileName,
+          // OAuth Client ID
+          TextFormField(
+            controller: _clientIdController,
+            decoration: const InputDecoration(
+              labelText: 'OAuth Client ID',
+              hintText: 'YOUR_CLIENT_ID.apps.googleusercontent.com',
+              prefixIcon: Icon(Icons.key_outlined),
             ),
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
-              alignment: Alignment.centerLeft,
+            validator: (value) {
+              if (value == null || value.trim().isEmpty) {
+                return 'OAuth Client ID is required';
+              }
+              return null;
+            },
+            onChanged: (_) => setState(() {
+              _testResult = null;
+              _isAuthenticated = false;
+            }),
+          ),
+          const SizedBox(height: 24),
+
+          // Sign in with Google
+          FilledButton.icon(
+            onPressed: _isAuthenticating ? null : _signInWithGoogle,
+            icon: _isAuthenticating
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.login),
+            label: Text(_isAuthenticated
+                ? 'Re-authenticate with Google'
+                : 'Sign in with Google'),
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 14),
             ),
           ),
-          if (_importedFileName.isNotEmpty) ...[
-            const SizedBox(height: 4),
+          if (_isAuthenticated) ...[
+            const SizedBox(height: 8),
             Row(
               children: [
                 Icon(Icons.check_circle, color: Colors.green[600], size: 16),
                 const SizedBox(width: 4),
                 Text(
-                  'Key file imported',
+                  'Authenticated',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: Colors.green[600],
                   ),
