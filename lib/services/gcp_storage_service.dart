@@ -1,9 +1,11 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:googleapis_auth/auth_io.dart';
 import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/gcp_config.dart';
 import '../providers/gcp_config_provider.dart';
@@ -64,29 +66,115 @@ const _scope = 'https://www.googleapis.com/auth/devstorage.full_control';
 
 class GcpStorageService {
   final GcpConfig config;
-  http.Client? _client;
+  AutoRefreshingAuthClient? _client;
 
   GcpStorageService(this.config);
 
   // ---- Authentication ----------------------------------------------------
 
-  /// Authenticate using the service-account JSON key.
+  /// Authenticate using OAuth 2.0 user credentials.
   /// Creates an auto-refreshing HTTP client scoped to Cloud Storage.
   Future<void> authenticate() async {
-    try {
-      final credentials = ServiceAccountCredentials.fromJson(
-        jsonDecode(config.serviceAccountJson),
+    if (config.refreshToken == null || config.refreshToken!.isEmpty) {
+      throw GcpStorageException(
+        statusCode: 401,
+        message: 'No refresh token available. Complete OAuth setup first.',
       );
-      _client = await clientViaServiceAccount(credentials, [_scope]);
+    }
+
+    try {
+      final expiry = config.accessTokenExpiry ?? DateTime.now().toUtc();
+      final credentials = AccessCredentials(
+        AccessToken(
+          'Bearer',
+          config.accessToken ?? '',
+          expiry.isUtc ? expiry : expiry.toUtc(),
+        ),
+        config.refreshToken,
+        [_scope],
+      );
+
+      _client = autoRefreshingClient(
+        ClientId(config.clientId, ''),
+        credentials,
+        http.Client(),
+      );
     } catch (e) {
       throw GcpStorageException(
         statusCode: 401,
-        message: 'Invalid credentials: $e',
+        message: 'OAuth authentication failed: $e',
       );
     }
   }
 
-  http.Client get _authClient {
+  // ---- OAuth Flow --------------------------------------------------------
+
+  /// Perform the full OAuth 2.0 authorization code flow.
+  /// Starts a local HTTP server, launches the browser, captures the callback,
+  /// and exchanges the code for tokens.
+  /// Returns the resulting AccessCredentials.
+  static Future<AccessCredentials> performOAuthFlow(String clientId) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final port = server.port;
+    final redirectUri = 'http://localhost:$port';
+
+    final authUrl = Uri.https('accounts.google.com', '/o/oauth2/v2/auth', {
+      'client_id': clientId,
+      'redirect_uri': redirectUri,
+      'response_type': 'code',
+      'scope': _scope,
+      'access_type': 'offline',
+      'prompt': 'consent',
+    });
+
+    await launchUrl(authUrl, mode: LaunchMode.externalApplication);
+
+    final request = await server.first;
+    final query = request.uri.queryParameters;
+    final code = query['code'];
+
+    if (code == null) {
+      await server.close();
+      throw GcpStorageException(
+        statusCode: 401,
+        message: 'OAuth consent denied or cancelled by user.',
+      );
+    }
+
+    request.response.statusCode = 200;
+    request.response.headers.set('Content-Type', 'text/html');
+    request.response.write(
+      '<html><body><h1>Authentication successful!</h1>'
+      '<p>You may close this window and return to the app.</p></body></html>',
+    );
+    await request.response.close();
+    await server.close();
+
+    final tokenResponse = await http.post(
+      Uri.https('oauth2.googleapis.com', '/token'),
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: {
+        'code': code,
+        'client_id': clientId,
+        'redirect_uri': redirectUri,
+        'grant_type': 'authorization_code',
+      },
+    );
+
+    if (tokenResponse.statusCode != 200) {
+      throw GcpStorageException(
+        statusCode: tokenResponse.statusCode,
+        message: 'Token exchange failed: ${tokenResponse.body}',
+      );
+    }
+
+    final tokenJson = jsonDecode(tokenResponse.body) as Map<String, dynamic>;
+    return AccessCredentials.fromJson(tokenJson);
+  }
+
+  // ---- Auth Client Access ------------------------------------------------
+
+  AutoRefreshingAuthClient get _authClient {
     if (_client == null) {
       throw GcpStorageException(
         statusCode: 401,
@@ -201,12 +289,7 @@ class GcpStorageService {
   // ---- Signed URL --------------------------------------------------------
 
   /// Generate a short-lived signed URL for an object (valid ~1 hour).
-  /// Uses the GCS JSON API signBlob approach via access-token auth.
   Future<String> getSignedUrl(String objectPath) async {
-    // For service-account authenticated clients we can use the built-in
-    // access token to construct a direct authenticated media URL.
-    // This avoids the complexity of self-signing and works for
-    // cached_network_image usage within the app.
     final encodedPath = Uri.encodeComponent(objectPath);
     return '$_baseUrl/b/${config.bucketName}/o/$encodedPath?alt=media';
   }
@@ -224,8 +307,8 @@ class GcpStorageService {
     if (response.statusCode >= 200 && response.statusCode < 300) return;
 
     final message = switch (response.statusCode) {
-      401 => 'Invalid credentials',
-      403 => 'Access denied — check bucket IAM',
+      401 => 'Invalid or expired credentials — please re-authenticate',
+      403 => 'Access denied — check bucket permissions',
       404 => objectPath != null ? 'Object not found: $objectPath' : 'Bucket not found',
       409 => 'Object already exists: $objectPath',
       _ => 'GCS error: ${response.body}',

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "github-server": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${env:GITHUB_TOKEN}"
+      },
+      "timeout": 60,
+      "alwaysAllow": ["search_repositories", "get_issue"]
+    }
+  }
+}
